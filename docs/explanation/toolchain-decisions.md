@@ -1,56 +1,67 @@
-# Technical Debt & Known Issues
+# Toolchain decisions
 
-This document tracks disabled warnings, skipped tests, and other technical debt that should be addressed in the future.
+Why some dependencies are held back and one lint rule is enforced without
+exceptions. Each entry says what was decided, the reason, and the condition
+under which it should be looked at again, so that an upgrade that looks
+overdue is not made by accident.
 
-## ESLint Rules Disabled
+Python 3.14 and Node 26 are pinned together in `Dockerfile`,
+`docker-compose.dev.yml`, `.github/workflows/test.yml` and `.nvmrc`; a bump
+changes all four.
 
-### Frontend (`frontend/eslint.config.js`)
+## Dependencies held back
 
-None - `react-hooks/set-state-in-effect` was re-enabled after refactoring
-`Settings.tsx` (form initializes from loaded data in an inner component,
-remounted via `key` on refetch) and `Dashboard.tsx` (countdown derived during
-render, driven by a tick interval).
+### TypeScript stays on 6.x
 
-## Skipped Tests
+Evaluated 2026-09-29. TypeScript 7.0 is the native Go compiler and ships no
+compiler API yet, and typescript-eslint 8.71 declares support for `<6.1.0`
+only, so typed linting would break.
 
-### Backend
+Revisit when typescript-eslint supports 7.x. TypeScript 7.1 is slated to
+bring the compiler API back.
 
-| Test File | Tests Skipped | Reason |
-|-----------|---------------|--------|
-| `integration/*` | All | Requires `--run-integration` flag and valid PHPSESSID |
+### jest-dom needs a type shim for Vitest 5
 
-**Test counts (as of last run):**
-- Backend: 1034 passed, 17 skipped (the skips are the `integration/*` files; they need `--run-integration` + a valid PHPSESSID)
-- Frontend: 253 passed, 0 skipped
+Added 2026-09-29. jest-dom 7.0.1 augments Vitest's old single-parameter
+`Assertion<T>`, which no longer merges with Vitest 5's `Assertion<R, T>`.
+`frontend/src/test/jest-dom.d.ts` bridges the matcher types through Vitest's
+`Matchers<R, T>` extension point.
 
-## Future Improvements
+Delete the shim when jest-dom ships Vitest 5 support
+(https://github.com/testing-library/jest-dom/issues/738).
 
-### Code Quality
+### Starlette's TestClient deprecation is left alone
 
-- [x] Re-enable `react-hooks/set-state-in-effect` after refactoring affected components
-- [x] Fix APScheduler event loop conflicts to enable scheduler e2e tests in CI (fixed by the automation-layer consolidation)
-- [x] Add more integration test coverage with mocked external services
-      (`tests/integration_mocked/` — real clients through `httpx.MockTransport`,
-      runs in CI; both clients take an optional `transport` for this)
+Starlette 1.x, which FastAPI depends on, warns that using its
+`TestClient` over `httpx` is deprecated in favour of `httpx2`. The warning
+comes from `fastapi/testclient.py`, shows up in every test run and is
+harmless today.
 
-### Dependency Notes
+Migrate the test client when FastAPI's own `TestClient` moves.
 
-- **TypeScript stays on 6.x** (evaluated 2026-09-29): 7.0 is the native Go
-  compiler and ships no compiler API yet, and typescript-eslint 8.71 declares
-  support for `<6.1.0` only, so typed linting would break. Revisit once
-  typescript-eslint supports 7.x (TS 7.1 is slated to bring the API back).
-- **jest-dom Vitest 5 type shim** (added 2026-09-29): jest-dom 7.0.1 augments
-  Vitest's old single-parameter `Assertion<T>`, which no longer merges with
-  Vitest 5's `Assertion<R, T>`. `frontend/src/test/jest-dom.d.ts` bridges the
-  matcher types through Vitest's `Matchers<R, T>` extension point. Delete it
-  once jest-dom ships Vitest 5 support
-  (https://github.com/testing-library/jest-dom/issues/738).
-- **Starlette 1.x TestClient deprecation**: FastAPI 0.141 pulls starlette 1.7,
-  whose `TestClient` warns that using it over `httpx` is deprecated in favour
-  of `httpx2`. Harmless for now; migrate the test client when FastAPI's own
-  `TestClient` moves.
-- **APScheduler stays on 3.x** (evaluated 2026-07-12): 4.0 has never shipped a
-  stable release (PyPI latest is 3.11.x), and the event-loop conflicts that
-  motivated the upgrade were fixed by the automation-layer consolidation
-  (scheduler e2e tests run, 0 skips). The `apscheduler>=3.11.0,<4` pin in
-  `backend/pyproject.toml` is deliberate; revisit if a stable 4.x appears.
+### APScheduler stays on 3.x
+
+Evaluated 2026-07-12. APScheduler 4.0 has never shipped a stable release, and
+the event-loop conflicts that first motivated the upgrade no longer occur:
+the scheduler end-to-end tests run without skips on 3.x. The
+`apscheduler>=3.11.0,<4` pin in `backend/pyproject.toml` is deliberate.
+
+Revisit if a stable 4.x appears.
+
+## Lint rules
+
+### `react-hooks/set-state-in-effect` stays on
+
+`frontend/eslint.config.js` takes the recommended `react-hooks` rules and
+turns none of them off, and the lint script runs with `--max-warnings 0`, so
+the rule cannot be bypassed with a warning. Setting state inside an effect to
+mirror other state costs an extra render pass; state is derived during render
+or reset by remounting instead.
+
+Two components show the two ways:
+
+- `Settings.tsx` initialises its form from loaded data in an inner component
+  that is remounted through `key={settings.updated_at}` when the saved
+  settings change.
+- `Dashboard.tsx` derives its countdown during render, driven by a tick
+  interval.
