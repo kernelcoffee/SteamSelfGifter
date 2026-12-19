@@ -1,6 +1,25 @@
-# SteamSelfGifter API Documentation
+# API reference
 
-This document defines the API contract between the backend and frontend services.
+The REST and WebSocket contract between the backend and the frontend. Paths
+are relative to the base URL unless they start with `/ws`.
+
+## Coverage
+
+The backend serves the operations below and this reference does not describe
+them yet; the Swagger UI of a running backend (`/docs`) lists them, without
+response shapes. Of the sections that follow, only System, Logs and WebSocket
+are checked against the routers.
+
+| Family | Not described yet |
+|---|---|
+| Analytics | `GET /analytics/entries/trends`, `GET /analytics/points`, `GET /analytics/recent-activity`, `GET /analytics/scheduler/summary` |
+| Entries | `GET /entries/failed`, `GET /entries/giveaway/{giveaway_id}`, `GET /entries/history`, `GET /entries/points/total`, `GET /entries/recent`, `GET /entries/stats`, `GET /entries/successful`, `GET /entries/{entry_id}` |
+| Games | `GET /games`, `POST /games/bulk-cache`, `GET /games/highly-rated`, `POST /games/refresh-stale`, `GET /games/search/{query}`, `GET /games/stats` |
+| Giveaways | `GET /giveaways/active`, `GET /giveaways/dlc`, `GET /giveaways/entered`, `GET /giveaways/expiring`, `GET /giveaways/search/{query}`, `GET /giveaways/stats`, `GET /giveaways/wishlist`, `GET /giveaways/won`, `POST /giveaways/{code}/check-safety`, `POST /giveaways/{code}/comment`, `POST /giveaways/{code}/hide-on-steamgifts`, `POST /giveaways/{code}/remove-entry` |
+| Scheduler | `POST /scheduler/pause`, `POST /scheduler/process`, `POST /scheduler/resume`, `POST /scheduler/run`, `POST /scheduler/sync-wins` |
+| Settings | `POST /settings/credentials`, `DELETE /settings/credentials`, `POST /settings/reset` |
+| System | `GET /system/info`, `DELETE /system/logs`, `GET /system/logs/export` |
+| Outside the base URL | `GET /`, `GET /health` |
 
 **Base URL:** `/api/v1`
 
@@ -726,7 +745,7 @@ Health check endpoint.
   "data": {
     "status": "healthy",
     "timestamp": "2026-01-12T18:00:00.000000",
-    "version": "2.0.0"
+    "version": "0.1.0"
   }
 }
 ```
@@ -735,14 +754,17 @@ Health check endpoint.
 
 ## Logs
 
-### GET /logs/
-Get activity logs.
+### GET /system/logs
+Get activity logs. The filters combine with AND.
 
 **Query Parameters:**
-- `level`: `info` | `warning` | `error`
-- `type`: `scan` | `entry` | `auth` | `system`
-- `limit`: number (1-100, default: 50)
+- `limit`: number (1-500, default: 50)
 - `offset`: number (default: 0)
+- `level`: `info` | `warning` | `error`
+- `event_type`: `scan` | `entry` | `error` | `config` | `scheduler` | `win`
+- `search`: string, case-insensitive match on the message
+- `from_date`: date (`YYYY-MM-DD`), only logs on or after this date
+- `to_date`: date (`YYYY-MM-DD`), only logs on or before this date
 
 **Response:**
 ```json
@@ -751,70 +773,59 @@ Get activity logs.
   "data": {
     "logs": [
       {
-        "id": 1,
+        "id": 123,
         "level": "info",
-        "type": "scan",
+        "event_type": "scan",
         "message": "Scan completed",
-        "details": { "new": 50, "updated": 10 },
         "created_at": "2026-01-12T15:00:00"
       }
     ],
-    "count": 100
+    "count": 412,
+    "limit": 50,
+    "offset": 0
   }
 }
 ```
 
-**Status:** Check if implemented in backend
+`count` is the number of logs that match the filters, not the size of the
+page.
 
 ---
 
 ## WebSocket
 
-### WS /ws
-WebSocket connection for real-time updates.
+### WS /ws/events
+WebSocket connection for real-time updates. The path is not under the base
+URL. Messages sent by the client are ignored.
 
-**Events (server -> client):**
+**Events (server -> client):** every event has the same envelope.
 ```json
 {
-  "type": "scan_completed",
-  "data": {
-    "new": 50,
-    "updated": 10
-  }
-}
-```
-
-```json
-{
-  "type": "entry_created",
+  "type": "entry_success",
   "data": {
     "giveaway_code": "FDVzQ",
     "game_name": "Portal 2",
     "points_spent": 15
-  }
+  },
+  "timestamp": "2026-01-12T18:00:00.000000"
 }
 ```
 
-```json
-{
-  "type": "points_updated",
-  "data": {
-    "points": 470,
-    "previous": 485
-  }
-}
-```
+**Event types:** `automation_cycle_completed`, `automation_cycle_failed`,
+`processing_completed`, `scan_completed`, `scan_failed`, `entry_success`,
+`entry_failed`, `win_check_failed`, `session_invalid`.
 
----
+The `data` of `processing_completed` and `scan_completed` is not described
+here yet. The others carry:
 
-## Missing Endpoints (to be implemented)
-
-The following endpoints are expected by the frontend but not yet implemented:
-
-1. **POST /giveaways/{code}/unhide** - Unhide a giveaway
-2. **GET /logs/** - Activity logs endpoint
-3. **DELETE /logs/** - Clear logs
-4. **GET /analytics/entries/trends** - Entry trends over time
+- `entry_success`: `giveaway_code`, `game_name`, `points_spent`
+- `entry_failed`: `giveaway_code`, `error`
+- `automation_cycle_failed`: `error`
+- `automation_cycle_completed`: the result of the cycle, the same object
+  `POST /scheduler/run` returns
+- `scan_failed`: `error`
+- `win_check_failed`: `error`
+- `session_invalid`: `reason`, `error_code`
 
 ---
 
