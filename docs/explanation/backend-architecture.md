@@ -1,344 +1,294 @@
-# Backend Architecture & Workflow
+# Backend architecture
 
-> Status: as-built description of `backend/src` (~16k LoC). The automation-layer
-> redundancy called out in earlier revisions (§6) has now been consolidated —
-> see §6 for the before/after and §7 for the resulting shape.
-> Audience: maintainers. Last reviewed: 2026-06-17.
+The backend is one FastAPI process that scrapes SteamGifts with the user's
+session cookie, enriches each game from the Steam store API, decides which
+giveaways to enter and enters them on a schedule. This document explains how
+its parts fit and why they are shaped the way they are. For the list of
+modules, models and jobs, see
+[Backend components](../reference/backend-components.md); for the HTTP
+surface, see the [API reference](../reference/api.md).
 
----
+## What the backend does
 
-## 1. What the backend does
+It serves one user. It signs in to SteamGifts with a `PHPSESSID`, caches the
+giveaway listings in SQLite, fetches review scores, genres and release dates
+from Steam, and enters the giveaways that match the user's settings. It also
+tracks wins, scores giveaways for traps, and exposes everything over a REST
+API and a WebSocket that the React frontend consumes.
 
-SteamSelfGifter is a single-user bot that logs into SteamGifts.com with a
-session cookie (`PHPSESSID`), scrapes the giveaway listings, enriches each game
-with data from the Steam store API, and automatically enters giveaways that
-match the user's criteria — on a schedule, unattended. It also tracks wins,
-detects unsafe ("trap") giveaways, and exposes everything over a REST + WebSocket
-API consumed by the React frontend.
+There is no authentication and no multi-process concurrency, by design: one
+process, one user, one SQLite database, on a trusted network. That choice
+keeps the code simple, and it is why the scheduler, the cool-down and the
+event bus can all be in-process singletons.
 
-There is **no external concurrency model and no auth** by design: it runs as one
-process on localhost (or in a single container), one user, one SQLite database.
+## Layers
 
----
-
-## 2. Layered architecture
-
-The code is a clean, conventional layered stack. Dependencies point downward
-only.
-
-```
-            ┌─────────────────────────────────────────────┐
-  HTTP/WS   │  api/         routers, schemas, deps, main    │
-            ├─────────────────────────────────────────────┤
-  logic     │  services/    giveaway, game, settings,       │
-            │               notification, scheduler         │
-            ├──────────────────────┬──────────────────────┤
-  data      │  repositories/       │  utils/  (external)    │
-            │  (SQLAlchemy)        │  steamgifts_client     │
-            │                      │  steam_client          │
-            ├──────────────────────┴──────────────────────┤
-  models    │  models/      ORM entities                    │
-            ├─────────────────────────────────────────────┤
-  infra     │  core/ (config, events, logging, exceptions)  │
-            │  db/   (session, migrations)                  │
-            └─────────────────────────────────────────────┘
-
-  workers/  ── background jobs that drive services on a schedule
-              (APScheduler). Sit "beside" the API, share the services.
-```
-
-| Layer | Responsibility | Key files |
-|-------|----------------|-----------|
-| `api/` | HTTP/WebSocket surface, request validation, DI wiring | `main.py`, `routers/*`, `schemas/*`, `dependencies.py` |
-| `services/` | Business logic; orchestrate repos + external clients | `giveaway_service.py`, `game_service.py`, `settings_service.py`, `notification_service.py`, `scheduler_service.py` |
-| `repositories/` | Data access; one per entity over a `BaseRepository` | `base.py`, `giveaway.py`, `entry.py`, `game.py`, `activity_log.py`, `settings.py` |
-| `utils/` | External I/O: SteamGifts scraping, Steam store API | `steamgifts_client.py`, `steam_client.py` |
-| `models/` | SQLAlchemy 2.0 ORM models | `giveaway.py`, `game.py`, `entry.py`, `activity_log.py`, `settings.py`, `scheduler_state.py` |
-| `workers/` | Scheduled background automation | `automation.py`, `processor.py`, `scanner.py`, `safety_checker.py`, `scheduler.py` |
-| `core/` | Cross-cutting: config, event bus, logging, exceptions | `config.py`, `events.py`, `logging.py`, `exceptions.py` |
-| `db/` | Async engine, session factory, migrations | `session.py`, `alembic/` |
-
-### Data model
-
-Six entities, two of them singletons (always `id=1`):
-
-- **Giveaway** — a scraped giveaway: `code`, `game_name`, `price`, `end_time`,
-  `is_entered`, `is_hidden`, `is_wishlist`, `is_won`, `is_safe`/`safety_score`,
-  the last cycle's `eligibility_reason`/`eligibility_detail`/`eligibility_checked_at`,
-  FK → Game.
-- **Game** — Steam store metadata: `review_score`, `total_reviews`,
-  `release_date`, `header_image`, `type`, `genres`/`categories` (JSON lists of
-  Steam `appdetails` description strings; NULL = not fetched yet, `[]` = Steam
-  returned none).
-- **Entry** — a record that we entered a giveaway: `points_spent`, `entry_type`
-  (`auto`/`manual`/`wishlist`), `status`.
-- **ActivityLog** — append-only event/audit feed surfaced in the UI.
-- **Settings** (singleton) — all user config incl. `phpsessid`,
-  `excluded_genres` and `included_genres` (JSON lists, default `[]`) and
-  `autojoin_priorities` (ordered JSON list, 0 to 3 items).
-- **SchedulerState** (singleton) — runtime counters: `total_scans`,
-  `total_entries`, `total_errors`, `last_scan_at`, `next_scan_at`.
-
----
-
-## 3. Two runtime entry points
-
-The backend is driven from two directions that share the same service layer:
-
-### a) Synchronous — the REST/WebSocket API
-
-`api/main.py` builds the FastAPI app, mounts routers under `/api/v1/*`, and the
-WebSocket under `/ws`. Per request, `dependencies.py` opens a DB session
-(`get_db`), constructs the needed services (each with freshly-started HTTP
-clients), and hands them to the router. Responses are ORM → Pydantic DTOs.
-
-The event bus (`core/events.py::event_manager`) lets services/workers
-`broadcast_event(...)`; the WebSocket router relays those to connected browsers
-for live updates.
-
-### b) Asynchronous — the scheduler
-
-On startup (`lifespan` in `main.py`), if `automation_enabled`:
-
-1. `scheduler_manager.start()` — a singleton wrapper around APScheduler's
-   `AsyncIOScheduler` (`workers/scheduler.py`).
-2. Register **`automation_cycle`** as an interval job every
-   `scan_interval_minutes` (default 30).
-3. Register **`safety_check_cycle`** every 45s (if `safety_check_enabled`).
-4. **Win checks** are scheduled dynamically: after a cycle enters anything,
-   `SchedulerService.schedule_next_win_check()` adds a one-shot date job timed
-   to just after the soonest-expiring entered giveaway ends.
-
----
-
-## 4. The core automation workflow
-
-This is the heart of the system: one run of `workers/automation.py::automation_cycle()`.
+Dependencies point downward, with one exception named below. A router
+validates, calls a service and shapes the response; a service holds the
+logic; a repository holds the queries.
 
 ```mermaid
 flowchart TD
-    A[automation_cycle every N min] --> B{phpsessid set?}
-    B -- no --> Z[skip: not authenticated]
-    B -- yes --> C[open session + start sg_client/steam_client + build services]
-    C --> D[Step 1: sync_giveaways regular]
-    D --> E[Step 2: sync_giveaways wishlist]
-    E --> F[Step 2.5: sync DLC if enabled]
-    F --> G[Step 3: sync_wins]
-    G --> H[Step 3.5: sync_entered_giveaways]
-    H --> H2[Step 3.75: safety sweep]
-    H2 --> H3[Step 3.9: refresh_stale_games, bounded batch]
-    H3 --> I{autojoin_enabled?}
-    I -- no --> K[skip entries]
-    I -- yes --> J[_process_entries]
-    J --> L{entered > 0?}
-    L -- yes --> M[schedule_next_win_check]
-    L -- no --> N[broadcast automation_cycle_completed]
-    K --> N
-    M --> N
-    N --> O[close clients]
+    api["api/ (routers, schemas, dependencies)"] --> services["services/"]
+    api -->|"manual triggers"| workers["workers/ (jobs and their bootstrap)"]
+    workers --> services
+    services --> repositories["repositories/"]
+    services --> utils["utils/ (SteamGifts and Steam clients)"]
+    repositories --> models["models/"]
+    services --> core["core/ (config, events, time, exceptions)"]
+    api --> db["db/session.py"]
+    workers --> db
 ```
 
-**`sync_giveaways` (the scrape + cache step):**
+*Requests and jobs enter at the top through two different doors and share
+everything from `services/` down.*
 
-```
-steamgifts_client.get_giveaways(page)        # scrape HTML (BeautifulSoup)
-  → for each giveaway:
-      game_service.get_or_fetch_game(...)     # Steam store API enrichment
-      giveaway_repo.upsert(...)               # cache in SQLite
-```
+The diagram shows the main flow, not every import. Every layer also imports
+`core/`. `api/` and `workers/` also reach `models/` and `utils/` directly
+(`api/dependencies.py` builds the HTTP clients), and `workers/win_check.py`
+uses a repository.
 
-**`_process_entries` (the entry step):**
+One dependency points upward and is not drawn: `SchedulerService` imports
+`scheduler_manager` from `workers/scheduler.py` and, inside the method that
+places the job, `run_win_check` from `workers/win_check.py`. Pausing, resuming
+and placing the win-check job are scheduler operations that the API reaches
+through a service.
 
-```
-policy_from_settings(settings)               # InvalidPolicyError → log_error, nothing entered
-points = giveaway_service.fetch_points()
-decide_cycle(policy, points)                 # decide + persist reason/detail for the whole pool
-  → plan_cycle: points_accumulating / budget_floor / cycle_cap on the ordered enter list
-  → for each planned giveaway (sequential):
-      sleep(entry_delay_min..max)              # human-like pacing, none before the first
-      giveaway_service.enter_giveaway(code)    # refresh xsrf → POST → record Entry
-      record_outcomes(...)                     # what actually happened; running balance re-checked
-      broadcast entry_success / entry_failed
-```
+The split exists so that the automatic path and the manual path cannot drift
+apart. The rule that decides whether a giveaway is entered lives in a service;
+the scheduled job, the manual trigger and the preview endpoint all call it.
 
-**Eligibility (`services/eligibility.py`):** this module is the one definition
-of the auto-join decision; there is no SQL mirror. A giveaway passes four
-gates (`expired`, `hidden`, `entered`, `unsafe`), is matched against the
-ordered `autojoin_priorities`, and, unless an exempt priority (wishlist or DLC)
-lifts it, runs the filter chain (`price_below_min`, `genre_excluded`,
-`genre_not_included`, `no_game_data`, `score_below_min`, `reviews_below_min`,
-`game_too_old`). The gates run through one loop shared by `decide` and `gate_of`,
-the gate-only view the entry loop uses to record an attempt the safety check
-refused (`unsafe`, or `hidden` when `auto_hide_unsafe` is off) instead of `eligible`. `decide` returns a `Decision` with a code and a small detail
-dict; `explain` renders it in the user's terms; `order_key` sorts the enter
-list; `CycleBudget`/`plan_cycle` add `budget_floor`, `cycle_cap` and
-`points_accumulating`. The rules live in the `GATES`, `FILTERS` and `OUTCOMES`
-tuples and `PRIORITY_TYPES`; `REASON_LABELS` and the data served by
-`GET /giveaways/registry` (`registry_as_data`) are derived from them, so a new
-rule is one entry there. Cycle results are stored on
-`Giveaway.eligibility_reason`/`eligibility_detail`; `preview_policy` and the
-`lens=autojoin` tab views evaluate live and persist nothing; they fill the game
-fields from the same games query as the decisions. Genre matching
-folds ASCII letters only. Unknown genres pass `excluded_genres` but fail a
-non-empty `included_genres`. Only store genres are available; Steam's
-user-voted tags are not in `appdetails`.
+## Two entry points
 
-**Stale-game refresh (step 3.9):** each cycle `refresh_stale_games` refreshes at
-most `GAME_REFRESH_BATCH_SIZE` (10) cached games, oldest first.
-`Game.needs_refresh` and `GameRepository.get_stale_games` share one definition
-of stale: never refreshed, older than 7 days, or `genres IS NULL` (rows cached
-before genres were stored). The per-giveaway read-through fetch during sync
-uses the narrower `is_stale_by_age`, so the genres backfill drains over cycles
-instead of as a burst. Apps Steam reports unavailable get `last_refreshed_at`
-advanced and NULL genres/categories set to `[]`, so they leave the queue. The
-cycle result key `game_refresh` is `{refreshed, skipped: false}`, or
-`{refreshed: 0, skipped: true, reason: "steam_rate_limited",
-retry_after_seconds}` during the Steam cool-down, plus `error` on failure; it
-is returned by `POST /scheduler/run` and broadcast with
-`automation_cycle_completed`.
+### Requests
 
-**Steam cool-down (`services/game_service.py::steam_cooldown`):** any Steam 429
-(from `appdetails`, from `GetAppReviews` inside a save, or an `appdetails` body
-that is not a JSON object) starts a process-wide 180 s cool-down. While it
-runs no Steam lookup is sent: cached rows are served, uncached apps get no row
-(filters needing game data report `no_game_data` until a later cycle), the
-batch refresh returns 0 and stops on the first 429, and `GET /games/{app_id}`
-answers 429 `STEAM_003` for uncached apps. Requests sent inside Steam's per-IP
-throttle extend it, hence the pause. `appdetails` is requested with
-`l=english` so genre names are one vocabulary. Review scores come from
-`GET api.steampowered.com/IUserReviewsService/GetAppReviews/v1/` (public, no
-key; `input_json` carries only `appid` and `num_per_page: 1`, so Steam's
-default languages and purchase type apply). Any non-200 answer, invalid
-JSON, or a `query_summary` field that is not a plain integer in range (score
-0–9, counts 0–2³¹−1; `REVIEW_SUMMARY_LIMITS` in `utils/steam_client.py`) is a
-failure, never "no reviews"; "no reviews" is a 200 without `query_summary`. A
-failed call keeps the cached review fields instead of zeroing them, and what
-happens to `last_refreshed_at` depends on the row:
+`api/main.py` mounts the routers under `/api/v1` and the WebSocket under
+`/ws/events`. For each request, `api/dependencies.py` opens a database session
+and builds the services the route asked for, with HTTP clients that are closed
+when the request ends.
 
-- throttled (429): unchanged, so the row is retried once the cool-down ends;
-- failed, row with cached reviews (`total_reviews > 0`): stamped now, and the
-  refresh counts as completed;
-- failed, row without cached reviews (placeholder zeros): stamped
-  `now − 7 d + REVIEW_RETRY_DELAY` (6 h), so the zeros are never served as
-  fresh, the row is due again after 6 h behind the rows already stale (rows
-  whose reviews keep failing rotate instead of holding every
-  `refresh_stale_games` slot), and `refresh_game` reports `failed`;
-- new row, reviews failed: saved with zeros and `last_refreshed_at` NULL, so
-  `refresh_stale_games` retries it first.
+Read-only giveaway routes use `get_giveaway_read_service`, whose SteamGifts
+client is never started. Starting a SteamGifts client fetches the homepage for
+the XSRF token, so a browse request built on the full service would cost a
+request to SteamGifts every time. The read service makes that impossible
+instead of relying on each route to avoid it.
 
-**Safety check (separate background job, `safety_check_cycle`, every 45s):**
+### Jobs
 
-```
-giveaway_repo.get_unchecked_eligible(limit=1) # is_safe IS NULL
-  → check_giveaway_safety(code)               # scrape description, score it
-  → if unsafe: hide_on_steamgifts(code)        # → is_hidden = True
+Background work runs on APScheduler through one wrapper, `scheduler_manager`
+in `workers/scheduler.py`. Two jobs exist:
+
+- `automation_cycle` is an interval job that runs every
+  `scan_interval_minutes`. It is registered at startup when
+  `automation_enabled` is set, and by `POST /scheduler/start`. Changing the
+  interval in the settings reschedules the running job in place.
+- `win_check` is a one-shot job that `SchedulerService` places shortly after
+  the next entered giveaway ends (see [Win checks](#win-checks)).
+
+Every job opens `automation_context()` (`workers/context.py`), which yields a
+session, the settings and the full service stack, and closes both HTTP clients
+on every path. A job cannot borrow the services of the request that scheduled
+it, because that request has long since closed its session and its clients.
+Without a `PHPSESSID` the context still yields, with `authenticated` false and
+no client started, so every job has the same skip path.
+
+The manual triggers under `/scheduler` are thin wrappers over the same
+functions: `/run` calls `automation_cycle` itself, and `/process` calls the
+entry loop the cycle uses. There is one engine, reached two ways.
+
+## The automation cycle
+
+One run of `automation_cycle()` in `workers/automation.py`:
+
+```mermaid
+flowchart TD
+    start["automation_cycle"] --> auth{"ctx.authenticated?"}
+    auth -- no --> skip["return skipped: not_authenticated"]
+    auth -- yes --> scan["sync_giveaways: regular, wishlist, DLC"]
+    scan --> wins["sync_wins"]
+    wins --> entered["sync_entered_giveaways"]
+    entered --> sweep["sweep_unchecked_safety, if safety_check_enabled"]
+    sweep --> refresh["refresh_stale_games, unless Steam is cooling down"]
+    refresh --> auto{"autojoin_enabled?"}
+    auto -- yes --> entries["_process_entries"]
+    entries --> wincheck["schedule_next_win_check, if anything was entered"]
+    auto -- no --> prune["prune_old_logs"]
+    wincheck --> prune
+    prune --> done["broadcast automation_cycle_completed"]
 ```
 
-The safety job and the entry job are **decoupled**: safety relies on hiding
-unsafe giveaways so the entry step's `unsafe`/`hidden` gates skip them. See §6 for why this doesn't actually protect entries in practice.
+*Each step up to the entries prepares data the entry step reads; the order is
+the point.*
 
----
+Each step runs in its own `try`. A failure is recorded under that step's key
+in the result (`results["scan"]["error"]`, for example) and the cycle goes on,
+because a SteamGifts page that fails to load should not stop the wins sync or
+the log pruning. The result dictionary is returned to `POST /scheduler/run`
+and broadcast as `automation_cycle_completed`.
 
-## 5. Component reference
+The order matters. The three scans come first so the cache is current. Wins
+and entered giveaways are synced next so the gates see what is already
+entered. The safety sweep and the game refresh run before the entries so that
+verdicts and genres are stored by the time giveaways are judged.
 
-| Component | Role | Notes |
-|-----------|------|-------|
-| `SteamGiftsClient` | Scrapes giveaways/wins/entered pages; enters/hides giveaways; manages xsrf token & session | No retry/backoff/rate-limit; brittle CSS selectors |
-| `SteamClient` | Steam store API for game metadata | Has rate limiter + retry/backoff; `appdetails` pinned to `l=english`; a non-object body raises `SteamAPIRateLimitError` |
-| `GiveawayService` | Sync giveaways/wins/entered, eligibility, enter, safety check, hide | The largest service; the orchestration hub |
-| `GameService` | Fetch/cache game metadata (incl. genres/categories), bounded stale refresh, genre counts, review tiers | Owns the shared Steam cool-down; `lookup_game` returns the row plus a `FetchStatus` (None on a cache hit) |
-| `SettingsService` | Read/write the Settings singleton | |
-| `NotificationService` | Write ActivityLog entries + broadcast events | |
-| `SchedulerService` | Scheduler control (start/stop/pause), state/stats, **win-check scheduling** | |
-| `SchedulerManager` | Singleton wrapper over APScheduler | Mirrors `is_running`/`is_paused` as its own state |
-| `event_manager` | In-process pub/sub → WebSocket | |
+The wishlist and DLC listings are always scanned, with the same page cap as
+the regular scan (`max_scan_pages`). The `is_wishlist` and
+`is_dlc` flags they maintain feed both the badges in the UI and the priority
+list.
 
----
+## The entry loop
 
-## 6. Automation-layer consolidation (done)
+`_process_entries` in `workers/processor.py` is the only place giveaways are
+entered automatically. It fails closed: an invalid stored priority or genre
+list, or a points balance that cannot be fetched, enters nothing.
 
-The layering was always sound, but the automation layer had grown three
-overlapping implementations of the same work plus a two-part safety design that
-protected little. That redundancy has now been consolidated. Below is what
-changed and why.
+It decides the whole candidate pool first (`decide_cycle`) and stores the
+reason on each giveaway, whatever the balance. Stored decisions therefore
+never go stale, and the UI can say why a giveaway was not entered even in a
+cycle that entered nothing.
 
-### 6.1 One "scan and enter" engine, shared by the manual triggers
+The budget follows the points actually spent, not the points planned.
+`CycleBudget` skips a candidate that would take the balance below
+`autojoin_stop_at` and allows at most `max_entries_per_cycle` attempts. A
+failed attempt spends nothing, so a cheaper giveaway later in the list is
+still tried. Nothing is entered while the balance is below
+`autojoin_start_at`.
 
-Every job now bootstraps through `automation_context()` and the manual triggers
-delegate to the same shared steps the scheduled cycle uses.
+Entries are sequential, with a random pause between attempts
+(`entry_delay_min` to `entry_delay_max` seconds) and none before the first. The pauses are a safety feature: parallel or back-to-back
+entries are what gets an account rate-limited.
 
-| Code path | How it's reached | State |
-|-----------|------------------|-------|
-| `workers/automation.py::automation_cycle` + `processor._process_entries` | scheduled job **and** `/run` | the single engine |
-| `workers/processor.py::process_giveaways` | `/process` | thin wrapper → opens context, delegates to `_process_entries` |
-| `workers/scanner.py::scan_giveaways` / `quick_scan` | `/scan`, `/scan/quick` | thin wrappers over `sync_giveaways` via the context |
-| `workers/automation.py::sync_wins_only` | `/sync-wins` | thin wrapper over the context |
-| `services/scheduler_service.py::run_automation_cycle` | — | **removed** (was dead and raised `TypeError`) |
+## Eligibility
 
-The four manual triggers are all still exposed (the frontend calls `/run`,
-`/scan`, `/process`, `/sync-wins`) — they're just thin wrappers now instead of
-parallel re-implementations.
+`services/eligibility.py` is the only definition of the auto-join decision.
+There is no SQL mirror: the cycle, the preview endpoint, the auto-join view of
+the Giveaways page and the label on each giveaway all go through it. A second
+copy of the rules in SQL would have to be kept identical by hand.
 
-### 6.2 Client/service bootstrap lives in one factory
+A giveaway passes through five stages:
 
-The previously copy-pasted block — "start `sg_client`, start `steam_client`,
-build the services, `try/finally close`" — is now `workers/context.py`:
+1. **Gates**, which nothing lifts: a giveaway that has ended, is hidden, is
+   already entered or was flagged by the safety check is never entered.
+2. **Priority match** against the user's ordered `autojoin_priorities`.
+3. **Exemption**: a giveaway that matches a wishlist or DLC item anywhere in
+   the list skips the filters.
+4. **Filters** on the price, the genres and the cached game data; the first
+   one that fails is the reason stored.
+5. **Ordering**: by the rank of the matched priority; inside the ending-soon
+   group, soonest first; then giveaways that also match a wishlist or DLC
+   item further down the list; then highest price first.
 
-```python
-async with automation_context() as ctx:   # yields session + ready services
-    if not ctx.authenticated:              # no PHPSESSID → services are None
-        return {"skipped": True, "reason": "not_authenticated"}
-    await ctx.giveaway_service.sync_giveaways(...)
-# clients + session closed automatically
-```
+The budget is not a filter. It is applied to the ordered list afterwards and
+produces its own outcomes. Every gate, filter, outcome and priority type is
+listed, in the order it is applied, under
+[Eligibility rules](../reference/backend-components.md#eligibility-rules).
 
-When unauthenticated it yields a context with `authenticated=False` and no
-clients started, so callers share one skip path.
+The rules live in the `GATES`, `FILTERS` and `OUTCOMES` tuples and in
+`PRIORITY_TYPES`. `REASON_LABELS` and the data served by
+`GET /giveaways/registry` are derived from them, so a new rule is one entry
+there, and the frontend reads the registry instead of mirroring it.
 
-### 6.3 Safety is now synchronous and inline
+Unknown data is treated conservatively. When a score, reviews or age
+threshold is set, a giveaway with no cached game fails (`no_game_data`). An
+unknown genre passes the exclude list and fails a non-empty include list. Only Steam store genres are
+available: Steam's user-voted tags are not in the `appdetails` response.
 
-The background `safety_check_cycle` job is **deleted**. When
-`settings.safety_check_enabled` is set, the entry loop calls
-`enter_giveaway_with_safety_check` (check → hide if unsafe → enter) per giveaway,
-so unsafe giveaways are never entered. This removes the racing 1-per-45s job and
-its "assume safe on error" bug. Cost: one extra HTTP fetch per entry —
-negligible against the existing 5–15s inter-entry sleep. Eligibility
-(`services/eligibility.py`) keys on `is_hidden`/`is_entered` and, through the `unsafe`
-gate, on `is_safe is False` (`is_safe` None passes on to the filters), so dropping the
-background job did not change which giveaways pass; inline hiding keeps unsafe
-giveaways out of future eligible lists.
+## Safety checks
 
-### 6.4 `SchedulerService` is now cohesive
+Trap giveaways are caught in two places, both inside the cycle and both only
+when `safety_check_enabled` is set.
 
-With `run_automation_cycle` gone it does exactly three related things: scheduler
-control passthrough, state/stats persistence, and win-check scheduling.
+`sweep_unchecked_safety` scores a small batch of never-checked giveaways per
+cycle, soonest-ending first, so that most giveaways already carry a verdict
+when the entry loop considers them. The entry loop then enters through
+`enter_giveaway_with_safety_check`, which reuses a fresh stored verdict or
+checks the page. With the setting off, the sweep is skipped and the loop
+enters without a check.
 
-### 6.5 One Alembic migration tree
+A verdict is `safe`, `borderline` or `unsafe`. Safe enters. Borderline is
+skipped and left for the user to review. Unsafe is hidden, on SteamGifts too
+when `auto_hide_unsafe` is set and in this app only otherwise. A safety check
+that fails skips the giveaway for the cycle rather than assuming it is safe.
 
-The orphaned, stale `src/db/migrations/` tree is **deleted**; `src/alembic/` is
-the only migration tree (`pyproject.toml` package list updated to match).
+The check is inline instead of a separate background job because a separate
+job races the entry loop: a giveaway could be entered before its verdict
+arrived. One extra page fetch per entry is small beside the pause between
+entries.
 
----
+## Game data and the Steam cool-down
 
-## 7. Resulting shape (engine)
+Game rows are a cache of the Steam store. `Game.needs_refresh` and
+`GameRepository.get_stale_games` share one definition of stale: never
+refreshed, older than `STALE_AFTER_DAYS`, or `genres IS NULL`, which marks
+rows cached before genres were stored. The values of the constants named in
+this section are under
+[Constants](../reference/backend-components.md#constants).
 
-```
-workers/
-  context.py     # automation_context(): the one bootstrap factory
-  automation.py  # automation_cycle(): the only orchestrator (scheduled + /run)
-                 # sync_wins_only(): thin /sync-wins wrapper
-  processor.py   # _process_entries(): the only entry loop (inline safety)
-                 # process_giveaways(): thin /process wrapper
-                 # enter_single_giveaway(): thin /enter wrapper
-  scanner.py     # scan_giveaways()/quick_scan(): thin /scan wrappers
-  scheduler.py   # SchedulerManager (unchanged)
-                 # safety_checker.py REMOVED — safety is inline at entry
+Two paths refresh the cache, and they are deliberately different. The
+read-through fetch during a scan uses the narrower `is_stale_by_age`, and
+`refresh_stale_games` refreshes a bounded batch per cycle
+(`GAME_REFRESH_BATCH_SIZE`), oldest first. If the scan refetched every row
+without genres, an upgrade would send a burst of requests to Steam; the
+bounded batch drains the backlog over cycles instead.
 
-services/
-  scheduler_service.py   # control + state + win-check ONLY
-```
+Any Steam 429 starts a process-wide cool-down
+(`STEAM_RATE_LIMIT_COOLDOWN_SECONDS` in `services/game_service.py`). While it
+runs, no Steam request is sent: cached rows are served, uncached apps get no
+row, and the batch refresh reports `skipped` with `steam_rate_limited`.
+Requests sent inside Steam's per-IP throttle extend it, which is why the
+backend pauses instead of retrying.
 
-Net effect: **one** automation path, **one** bootstrap, **one** safety mechanism
-(synchronous), and the dead `TypeError` path plus the orphan migration tree
-gone. No layer boundaries changed — this was consolidation within the
-workers/scheduler area, not a rewrite.
+A failed review lookup never overwrites the reviews of an existing row with
+zeros, and what happens to the row's refresh time depends on the failure.
+After a 429 it is left alone, so a stale row is retried once the cool-down
+ends. After any other failure, a row that holds reviews keeps them and counts
+as refreshed, and a row that holds none is made due again after
+`REVIEW_RETRY_DELAY` rather than at once, so rows whose reviews keep failing
+rotate instead of holding every slot of the batch. A new
+row whose review lookup failed is stored with no refresh time, so it is stale
+from the start and the batch refresh retries it.
+
+## Win checks
+
+A win can only appear after a giveaway ends, so polling the won page on an
+interval would mostly find nothing. `schedule_next_win_check` instead places
+one `win_check` job a few minutes after the end of the soonest-ending
+giveaway that is entered, not won and still running; the margin leaves
+SteamGifts time to draw the winner. When the job runs
+(`run_win_check` in `workers/win_check.py`) it syncs the won page and
+schedules the next one. With no entered giveaway pending, the job is removed.
+An entry made through the API moves the job earlier when the new giveaway
+ends sooner (`update_win_check_for_new_entry`).
+
+A failed win check is written to the activity log and broadcast as
+`win_check_failed`, and the next check is still scheduled.
+
+## Live updates
+
+`event_manager` in `core/events.py` is an in-process publish and subscribe
+hub. The workers publish through `event_manager.broadcast_event(type, data)`,
+and the session-expired handler in `api/middleware.py` publishes
+`session_invalid`; every client connected to `/ws/events` receives
+`{type, data, timestamp}`. A client that
+fails to receive an event is dropped. Because the hub lives in the process,
+it works only as long as the backend is a single process.
+
+## Time
+
+SQLite has no timezone support, so the database stores naive UTC datetimes,
+and the models, repositories and services take the "now" they write or
+compare from `utcnow()` in `core/time.py`. A naive local time compared with a
+stored value would be silently wrong on a host that is not in UTC.
+
+Two places use an aware `datetime.now(UTC)` instead. The workers use it only
+to measure how long a run took. `api/routers/analytics.py` uses it for the
+cut-off times it passes to its queries, which is an inconsistency with the
+rule above and not a second convention.
+
+## Database and migrations
+
+The database path comes from `get_data_dir()` in `core/config.py`: `/config`
+when that directory exists (the container volume), `./data` otherwise.
+`init_db()` in `db/session.py` runs Alembic's upgrade at startup, so a new
+version migrates its own database. The revisions live in
+`backend/src/alembic/versions/`.
