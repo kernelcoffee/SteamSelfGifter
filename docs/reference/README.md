@@ -13,6 +13,8 @@ the same format, without the reasons behind it.
   - [Scheduler](api-scheduler.md)
   - [System](api-system.md)
   - [WebSocket](api-websocket.md)
+- [Deployment](deployment.md): the container image and its tags, the ports,
+  the volume, the environment variables and the data directory.
 - [Backend components](backend-components.md): the layers, models, services,
   repositories, workers, scheduled jobs, eligibility rules, fallbacks and
   constants of `backend/src/`.
