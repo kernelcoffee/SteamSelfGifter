@@ -1266,7 +1266,7 @@ async def test_refresh_game_new_row_with_failed_reviews_is_not_reported_refreshe
     "Game data refreshed successfully". A new row whose reviews failed is
     deliberately left unrefreshed (last_refreshed_at None), so reporting it
     REFRESHED yields refreshed=true with last_refreshed_at null, which
-    docs/reference/api.md defines as the shape of a refresh that did not complete."""
+    docs/reference/api-games.md defines as the shape of a refresh that did not complete."""
     async with test_db() as session:
         service = GameService(session, mock_steam_client)
         mock_steam_client.get_app_details = AsyncMock(return_value=STEAM_GAME_WITH_GENRES)

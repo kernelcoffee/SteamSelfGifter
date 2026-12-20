@@ -1,918 +1,295 @@
 # API reference
 
-The REST and WebSocket contract between the backend and the frontend. Paths
-are relative to the base URL unless they start with `/ws`.
+The HTTP and WebSocket interface of the SteamSelfGifter backend. This page
+holds what every operation shares (the base URL, the response envelope and the
+error shapes) and lists every operation; each family of operations is
+described in its own file.
 
-## Coverage
+## Base URL
 
-The backend serves the operations below and this reference does not describe
-them yet; the Swagger UI of a running backend (`/docs`) lists them, without
-response shapes. Of the sections that follow, only System, Logs and WebSocket
-are checked against the routers.
-
-| Family | Not described yet |
+| Item | Value |
 |---|---|
-| Analytics | `GET /analytics/entries/trends`, `GET /analytics/points`, `GET /analytics/recent-activity`, `GET /analytics/scheduler/summary` |
-| Entries | `GET /entries/failed`, `GET /entries/giveaway/{giveaway_id}`, `GET /entries/history`, `GET /entries/points/total`, `GET /entries/recent`, `GET /entries/stats`, `GET /entries/successful`, `GET /entries/{entry_id}` |
-| Games | `GET /games`, `POST /games/bulk-cache`, `GET /games/highly-rated`, `POST /games/refresh-stale`, `GET /games/search/{query}`, `GET /games/stats` |
-| Giveaways | `GET /giveaways/active`, `GET /giveaways/dlc`, `GET /giveaways/entered`, `GET /giveaways/expiring`, `GET /giveaways/search/{query}`, `GET /giveaways/stats`, `GET /giveaways/wishlist`, `GET /giveaways/won`, `POST /giveaways/{code}/check-safety`, `POST /giveaways/{code}/comment`, `POST /giveaways/{code}/hide-on-steamgifts`, `POST /giveaways/{code}/remove-entry` |
-| Scheduler | `POST /scheduler/pause`, `POST /scheduler/process`, `POST /scheduler/resume`, `POST /scheduler/run`, `POST /scheduler/sync-wins` |
-| Settings | `POST /settings/credentials`, `DELETE /settings/credentials`, `POST /settings/reset` |
-| System | `GET /system/info`, `DELETE /system/logs`, `GET /system/logs/export` |
-| Outside the base URL | `GET /`, `GET /health` |
+| Base URL of the operations | `/api/v1` |
+| Served outside the base URL | `GET /`, `GET /health`, `WS /ws/events` |
+| Authentication | None: no operation takes credentials |
+| OpenAPI document | `/openapi.json`, with Swagger UI at `/docs` and ReDoc at `/redoc` |
 
-**Base URL:** `/api/v1`
+A path is matched exactly, trailing slash included: `GET /api/v1/games/` is
+served and `GET /api/v1/games` is not. A path that matches no operation
+answers `404` with `{"detail": "Not Found"}`; there is no redirect from one
+form to the other. A served path called with a method it does not serve
+answers `405` with `{"detail": "Method Not Allowed"}`.
 
-**Response Format:** All responses follow this structure:
-```json
-{
-  "success": true,
-  "data": { ... },
-  "meta": {
-    "timestamp": "2026-01-12T18:00:00.000000Z"
-  }
-}
-```
+The OpenAPI document describes the paths, the parameters and the request
+bodies. It declares no field of a success response, so the shapes of `data`
+are described only here.
 
-**Error Format:**
-```json
-{
-  "detail": "Error message"
-}
-```
-or
-```json
-{
-  "error": {
-    "message": "Error message",
-    "code": "ERR_CODE",
-    "details": { ... }
-  }
-}
-```
+## Success envelope
 
----
+Every operation answers a success with this JSON object, except `GET /` and
+`GET /health`, which return a bare object, and `GET /system/logs/export`,
+which returns a file.
 
-## Settings
-
-### GET /settings/
-Get current application settings.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "id": 1,
-    "phpsessid": "string | null",
-    "user_agent": "string",
-    "xsrf_token": "string | null",
-    "safety_check_enabled": true,
-    "auto_hide_unsafe": true,
-    "autojoin_enabled": false,
-    "autojoin_start_at": 350,
-    "autojoin_stop_at": 200,
-    "autojoin_min_price": 10,
-    "autojoin_min_score": 7,
-    "autojoin_min_reviews": 1000,
-    "autojoin_max_game_age": null,
-    "autojoin_priorities": [{"type": "wishlist"}],
-    "excluded_genres": [],
-    "included_genres": [],
-    "scan_interval_minutes": 30,
-    "max_entries_per_cycle": 10,
-    "automation_enabled": false,
-    "max_scan_pages": 3,
-    "entry_delay_min": 8,
-    "entry_delay_max": 12,
-    "log_retention_days": 30,
-    "last_synced_at": "datetime | null",
-    "created_at": "datetime",
-    "updated_at": "datetime"
-  }
-}
-```
-
-### PUT /settings/
-Update application settings (partial updates supported).
-
-**Request Body:** (all fields optional)
-```json
-{
-  "phpsessid": "string",
-  "user_agent": "string",
-  "safety_check_enabled": true,
-  "auto_hide_unsafe": true,
-  "autojoin_enabled": true,
-  "autojoin_start_at": 350,
-  "autojoin_stop_at": 200,
-  "autojoin_min_price": 10,
-  "autojoin_min_score": 7,
-  "autojoin_min_reviews": 1000,
-  "autojoin_max_game_age": 5,
-  "autojoin_priorities": [{"type": "dlc"}, {"type": "ending_soon", "threshold_minutes": 60}, {"type": "wishlist"}],
-  "excluded_genres": ["Sports", "Racing"],
-  "included_genres": ["RPG", "Indie"],
-  "scan_interval_minutes": 30,
-  "max_entries_per_cycle": 10,
-  "automation_enabled": true,
-  "max_scan_pages": 3,
-  "entry_delay_min": 8,
-  "entry_delay_max": 12,
-  "log_retention_days": 30
-}
-```
-
-**Null and omitted fields.** An omitted field is unchanged. An explicit `null` is stored as `NULL` for `phpsessid`, `xsrf_token`, `autojoin_min_score`, `autojoin_min_reviews` and `autojoin_max_game_age` (the filter is off). Explicit `null` for `autojoin_priorities` leaves it unchanged. Explicit `null` for any other field returns 400 `"<field> cannot be null"` and writes nothing. A body that reduces to nothing (`{}`) returns 400 `"No fields provided for update"`. The removed keys `wishlist_priority_enabled`, `dlc_priority_enabled`, `ending_soon_priority_enabled` and `ending_soon_threshold_minutes` are ignored if sent.
-
-| Field | Type | Default / reset | Validation (422 on failure, nothing written) |
-|---|---|---|---|
-| `autojoin_priorities` | ordered list of 0 to 3 items | `[{"type": "wishlist"}]` | item is `{"type": "wishlist"}`, `{"type": "dlc"}` or `{"type": "ending_soon", "threshold_minutes": 5..10080}`; no duplicate types, no extra keys |
-| `autojoin_min_score` | int 0..10 or `null` | 7 | `null` = no minimum; `0` still requires cached game data |
-| `autojoin_min_reviews` | int >= 0 or `null` | 1000 | same semantics as the score |
-| `max_entries_per_cycle` | int >= 1 | 10 | never `null` |
-| `excluded_genres`, `included_genres` | list of Steam genre names | `[]` | see below |
-
-`excluded_genres` and `included_genres` are lists of Steam genre names (never `null` in responses). `[]` clears a list. The server normalizes each in this order: strip each item, drop empty items, reject any item longer than 64 characters (422), dedupe case-insensitively (ASCII) keeping the first spelling, reject more than 50 items (422). A non-list value or non-string items return 422, and the message names the field. The response echoes the normalized list in the user's order, e.g. `[" Action", "action", "Indie", ""]` is stored as `["Action", "Indie"]`. `POST /settings/reset` sets both back to `[]`. The two lists may overlap; exclusion wins at evaluation time.
-
-**Auto-join decision.** One engine, `services/eligibility.py`, decides every giveaway: it runs in the automation cycle, in the preview endpoints, in the Giveaways lens and when labelling a giveaway. The stages, in order:
-
-1. Gates, never lifted: `expired`, `hidden`, `entered`, `unsafe`.
-2. Priority match against `autojoin_priorities`: the first matching item gives the giveaway its `priority` and `rank`.
-3. Exemption: `wishlist` and `dlc` items skip the filters for a giveaway that matches any such item (`lifted_by`); `ending_soon` never skips them.
-4. Filters, first failure wins: `price_below_min`, `genre_excluded`, `genre_not_included`, `no_game_data`, `score_below_min`, `reviews_below_min`, `game_too_old`.
-5. Ordering, then the cycle budget (`budget_floor`, `cycle_cap`, `points_accumulating`).
-
-Unknown data: a giveaway with no cached game, or genres `null` or `[]`, is never excluded by `excluded_genres`. With a non-empty `included_genres`, unknown or empty genres fail (`genre_not_included`). A score, reviews or age threshold that is set requires cached game data (`no_game_data` otherwise); an unknown score or review count counts as 0, and an unknown release date fails the age limit. Games cached before genres were stored get them from the background stale-game refresh over the next cycles. Only Steam store genres are matched.
-
-**Response:** Same as GET /settings/
-
-**Entry order:** each automation cycle enters candidates by priority rank (the order of `autojoin_priorities`), first item first. Inside an `ending_soon` group the soonest `end_time` comes first (a giveaway is ending soon when `end_time - now` is at most `threshold_minutes`, inclusive); everything else, including the unmatched rest, stays in price-descending order. A giveaway that also matches a later exempt item sorts before one that does not. `max_entries_per_cycle` and the `autojoin_stop_at` budget apply after the ordering, on the points balance actually spent; giveaways skipped for points do not use a cap slot. With `autojoin_priorities` empty, wishlist and DLC giveaways obey every filter and the order is price descending.
-
-### POST /settings/test-session
-Test if the configured PHPSESSID is valid.
-
-**Response (success):**
-```json
-{
-  "success": true,
-  "data": {
-    "valid": true,
-    "username": "kernelcoffee",
-    "points": 485
-  }
-}
-```
-
-**Response (invalid session):**
-```json
-{
-  "success": true,
-  "data": {
-    "valid": false,
-    "error": "Could not extract XSRF token - not authenticated?"
-  }
-}
-```
-
-### POST /settings/validate
-Validate current configuration.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "is_valid": true,
-    "errors": [],
-    "warnings": []
-  }
-}
-```
-
----
-
-## Giveaways
-
-### GET /giveaways/
-List giveaways with optional filters.
-
-**Query Parameters:**
-- `status`: `active` | `entered` | `all` (default: active)
-- `is_entered`: `true` | `false`
-- `is_hidden`: `true` | `false`
-- `type`: `game` | `dlc` | `bundle`
-- `search`: string (search in game_name)
-- `sort`: `end_time` | `price` | `discovered_at`
-- `order`: `asc` | `desc`
-- `limit`: number (1-100, default: 50)
-- `offset`: number (default: 0)
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "giveaways": [
-      {
-        "id": 1,
-        "code": "FDVzQ",
-        "url": "https://www.steamgifts.com/giveaway/FDVzQ/",
-        "game_id": 123,
-        "game_name": "Portal 2",
-        "price": 15,
-        "copies": 1,
-        "end_time": "2026-01-15T12:00:00",
-        "is_hidden": false,
-        "is_entered": false,
-        "is_safe": true,
-        "safety_score": 85,
-        "discovered_at": "2026-01-12T10:00:00",
-        "entered_at": null,
-        "created_at": "2026-01-12T10:00:00",
-        "updated_at": "2026-01-12T10:00:00"
-      }
-    ],
-    "count": 155
-  }
-}
-```
-
-Giveaway objects returned by the list endpoints (`/giveaways/`, `/giveaways/active`, `/giveaways/wishlist`, `/giveaways/dlc`, `/giveaways/entered`, `/giveaways/won`) and by `GET /giveaways/{code}` also carry fields joined from the cached game, among them `game_thumbnail` and `game_genres`. `game_genres` is the cached game's Steam genre list (possibly `[]`), or `null` when the giveaway has no `game_id`, the game is not cached, or its genres were not fetched yet. `eligibility_*` fields are described above.
-
-Every giveaway object also carries the stored result of the last automation cycle:
-
-| Field | Type | Meaning |
+| Field | Type | Description |
 |---|---|---|
-| `eligibility_reason` | string or null | decision code, e.g. `eligible`, `price_below_min`, `genre_not_included`, `budget_floor`; null until evaluated |
-| `eligibility_detail` | object or null | small flat object with the user's values (actual versus threshold) |
-| `eligibility_label` | string or null | `eligibility_reason` rendered server-side in the user's terms; `Joinable` for an enter outcome |
-| `eligibility_kind` | `enter` \| `gate` \| `filter` \| `budget` or null | code family (not a database column) |
-| `eligibility_checked_at` | datetime (Z) or null | when the cycle recorded it |
-
-`price_above_max` is no longer produced. Stored `price_above_max` reasons were cleared by the migration.
-
-### GET /giveaways/registry
-The decision engine as data: `gates`, `filters` (each with the `setting` that drives it), `outcomes`, `priority_types` (label, description, `exempt_from_filters`, `params` with min, max and default) and `limits` (`genre_max_items` 50, `genre_max_length` 64, `max_priority_items` 3). The frontend fetches it once and holds no copy of labels or bounds. It contains no session data and is declared before `/{code}`.
-
-### POST /giveaways/preview
-Dry-run a policy without saving it. Query: `limit` (1-100, default 20). Body: exactly the seven policy fields, all required, validated like `PUT /settings/`: `autojoin_min_price`, `autojoin_min_score`, `autojoin_min_reviews`, `autojoin_max_game_age`, `excluded_genres`, `included_genres`, `autojoin_priorities`. A missing or invalid field returns 422; unknown extra keys are ignored.
+| `success` | boolean | Always `true` |
+| `data` | object or array | The result of the operation, described in its entry |
+| `meta.timestamp` | string | Time of the response: UTC, ISO 8601 with a trailing `Z`; the microseconds are left out when they are zero |
 
 ```json
 {
   "success": true,
   "data": {
-    "candidates": [
-      {
-        "code": "FDVzQ",
-        "decision": {
-          "code": "eligible", "label": "Joinable",
-          "detail": {"priority": "wishlist", "rank": 0, "lifted_by": "wishlist"},
-          "priority": "wishlist", "rank": 0, "lifted_by": "wishlist"
-        }
-      }
-    ],
-    "count": 3,
-    "pool": 120,
-    "counts": {"eligible": 3, "score_below_min": 80, "hidden": 37},
-    "budget_applied": false
+    "status": "healthy"
+  },
+  "meta": {
+    "timestamp": "2026-01-12T18:00:00.123456Z"
   }
 }
 ```
 
-`candidates` holds full giveaway objects (shortened above) plus `decision`, in entry order, sliced to `limit`. `count` is the total number of enter candidates; `pool` is the number of active, not-entered giveaways evaluated (hidden included); `counts` maps each code to its number and sums to `pool`. Nothing is persisted, no points are fetched, no budget is applied, and nothing is sent to SteamGifts or Steam. The stored `autojoin_priorities` is not read, so a corrupt stored list does not affect this call.
+The entries show `data` only. Datetimes inside `data` are UTC; some fields
+carry a trailing `Z` and some do not, and each entry's example shows the form
+of its fields.
 
-### GET /giveaways/eligible
-Same response as `POST /giveaways/preview`, computed from the saved settings. Query: `limit` (1-100, default 20); no other parameters. The key `giveaways` is no longer returned. A stored priority list that cannot be parsed returns the 500 envelope with code `CONFIG_002`. Stored `eligibility_*` fields are not changed.
+## Side effects
 
-### Auto-join lens
-`GET /giveaways/active`, `/giveaways/wishlist` and `/giveaways/dlc` accept `lens=autojoin` (any other value returns 422). The pool is the tab's not-entered rows under the usual conditions and browse parameters (`min_score`, `is_safe`, `min_chance`, `ending_within` where accepted), unpaginated; the saved policy is evaluated live. Response data: `{"giveaways": [...candidates with decision, in entry order, sliced by limit/offset], "count": <enter candidates in the pool>, "lens": "autojoin", "budget_applied": false}`. Without `lens` the response is unchanged. `GET /giveaways/?is_entered=false` applies no policy and no longer accepts `min_price`, `max_price`, `min_score` or `min_reviews`.
+The opening paragraph of each entry ends with the side effects of the
+operation: `Sends:` (requests to SteamGifts or Steam), `Writes:` (database
+rows) and `Events:` (WebSocket events). An entry with none of them says that
+the operation reads the database only.
 
-### GET /giveaways/{code}
-Get a single giveaway by code.
+One write is not repeated in the entries. The settings row and the scheduler
+state row exist once each; an operation that reads one of them on a database
+that does not hold it creates it with the default values.
 
-**Path Parameters:**
-- `code`: string (SteamGifts giveaway code, e.g., "FDVzQ")
+## Errors
 
-**Response:**
+An error has one of three bodies. The **Errors** part of each entry says which
+status and which body an operation returns, and when.
+
+### `detail` text
+
+Returned when a route rejects the request itself.
+
 ```json
 {
-  "success": true,
-  "data": {
-    "id": 1,
-    "code": "FDVzQ",
-    "url": "https://www.steamgifts.com/giveaway/FDVzQ/",
-    "game_id": 123,
-    "game_name": "Portal 2",
-    "price": 15,
-    "copies": 1,
-    "end_time": "2026-01-15T12:00:00",
-    "is_hidden": false,
-    "is_entered": false,
-    "is_safe": true,
-    "safety_score": 85,
-    "discovered_at": "2026-01-12T10:00:00",
-    "entered_at": null,
-    "created_at": "2026-01-12T10:00:00",
-    "updated_at": "2026-01-12T10:00:00"
-  }
+  "detail": "Giveaway with code 'AbCd1' not found"
 }
 ```
 
-### POST /giveaways/{code}/enter
-Enter a giveaway.
+### `error` object
 
-**Path Parameters:**
-- `code`: string (SteamGifts giveaway code)
+Returned when the application raises an error while it handles the request.
 
-**Request Body:** (optional)
-```json
-{
-  "entry_type": "manual"
-}
-```
-- `entry_type`: `manual` | `auto` | `wishlist` (default: manual)
+| Field | Type | Description |
+|---|---|---|
+| `error.message` | string | Text of the error |
+| `error.code` | string | One of the codes below |
+| `error.details` | object | Extra data that depends on the error; `{}` when there is none |
 
-**Response (success):**
-```json
-{
-  "success": true,
-  "data": {
-    "success": true,
-    "points_spent": 15,
-    "message": "Successfully entered giveaway",
-    "entry_id": 42
-  }
-}
-```
-
-**Response (failure - 400):**
-```json
-{
-  "detail": "Already entered" | "Insufficient points" | "Giveaway ended"
-}
-```
-
-### POST /giveaways/{code}/hide
-Hide a giveaway from recommendations.
-
-**Path Parameters:**
-- `code`: string (SteamGifts giveaway code)
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "message": "Giveaway hidden",
-    "code": "FDVzQ"
-  }
-}
-```
-
-### POST /giveaways/{code}/unhide
-Unhide a giveaway.
-
-**Path Parameters:**
-- `code`: string (SteamGifts giveaway code)
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "message": "Giveaway unhidden",
-    "code": "FDVzQ"
-  }
-}
-```
-
-**Status:** NOT IMPLEMENTED - needs to be added to backend
-
-### POST /giveaways/sync
-Trigger a manual sync of giveaways from SteamGifts.
-
-**Query Parameters:**
-- `pages`: number (1-10, default: 3)
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "new": 50,
-    "updated": 10,
-    "pages_synced": 3
-  }
-}
-```
-
----
-
-## Games
-
-Cached Steam store data. Every game object (`GET /games/`, `/games/{app_id}`, `/games/search/{query}`, `/games/highly-rated`) carries `"genres": string[] | null` and `"categories": string[] | null`: the Steam `appdetails` genre and category descriptions in Steam's order (e.g. `["Action", "Indie"]`, `["Single-player", "Steam Achievements"]`), `[]` when Steam returned none, `null` when the row was cached before genres were stored and has not been refreshed yet. Store data is fetched with `l=english`, so the names are English.
-
-### GET /games/genres
-Distinct genres across all cached games (any type), with the number of games carrying each. Sorted by `count` descending, then `name` ascending. Games with `genres` `null` or `[]` contribute nothing; an empty cache returns `{"genres": []}`. No query parameters, no pagination.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "genres": [
-      { "name": "Action", "count": 2 },
-      { "name": "Indie", "count": 1 },
-      { "name": "RPG", "count": 1 }
-    ]
-  }
-}
-```
-
-### GET /games/{app_id}
-Get a game by Steam App ID, fetching it from Steam when it is not cached (or when `force_refresh=true`).
-
-**Query Parameters:**
-- `force_refresh`: `true` | `false` (default: false)
-
-**Errors:**
-- 404 `"Game with App ID {app_id} not found"` when Steam does not serve the app.
-- 429 when the app is not cached and Steam is rate limiting (see Steam cool-down below). A cached row is still returned with 200 during the cool-down.
 ```json
 {
   "error": {
-    "code": "STEAM_003",
-    "message": "Steam is rate limiting requests, retry in 120 s",
-    "details": { "app_id": 620, "retry_after_seconds": 120 }
-  }
-}
-```
-
-### POST /games/{app_id}/refresh
-Force a refresh of one game from Steam.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "refreshed": true,
-    "message": "Game data refreshed successfully",
-    "last_refreshed_at": "2026-01-12T10:00:00Z",
-    "retry_after_seconds": null
-  }
-}
-```
-
-When the refresh does not complete, `refreshed` is `false`, `last_refreshed_at` is `null` and the cached row is kept:
-- rate limited (including when `appdetails` was saved but `GetAppReviews` was throttled): `"Steam is rate limiting requests, retry in N s"`, with `retry_after_seconds` set
-- unavailable on Steam: `"Game with App ID N not found on Steam"`
-- any other Steam failure: `"Steam request failed, cached data kept"`; this includes the case where `appdetails` was saved (name, genres, release date updated) but `GetAppReviews` failed on a row with no cached reviews: the row then keeps its zeros, is not marked refreshed, and is retried by the stale refresh after 6 h
-
-**Steam cool-down:** any Steam 429 (from `appdetails` or `GetAppReviews`), or an `appdetails` reply whose body is not an object (e.g. HTTP 200 with `null`), starts a process-wide 180 s cool-down during which no Steam request is sent. Cached rows are served as is, uncached apps get no row, and `POST /games/refresh-stale` refreshes nothing.
-
----
-
-## Entries
-
-### GET /entries/
-List entry history.
-
-**Query Parameters:**
-- `status`: `success` | `failed` | `all`
-- `type`: `manual` | `auto` | `wishlist`
-- `limit`: number (1-100, default: 50)
-- `offset`: number (default: 0)
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "entries": [
-      {
-        "id": 1,
-        "giveaway_id": 42,
-        "points_spent": 15,
-        "status": "success",
-        "entry_type": "manual",
-        "error_message": null,
-        "entered_at": "2026-01-12T15:30:00",
-        "created_at": "2026-01-12T15:30:00",
-        "giveaway": {
-          "code": "FDVzQ",
-          "game_name": "Portal 2",
-          "price": 15
-        }
-      }
-    ],
-    "count": 42
-  }
-}
-```
-
----
-
-## Analytics
-
-### GET /analytics/overview
-Get comprehensive analytics overview.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "giveaways": {
-      "total": 155,
-      "active": 100,
-      "entered": 30,
-      "hidden": 5
-    },
-    "entries": {
-      "total": 42,
-      "successful": 40,
-      "failed": 2,
-      "success_rate": 95.2,
-      "total_points_spent": 450
-    },
-    "by_type": {
-      "manual": 10,
-      "auto": 30,
-      "wishlist": 2
+    "message": "An unexpected error occurred",
+    "code": "SYS_001",
+    "details": {
+      "type": "OperationalError"
     }
   }
 }
 ```
 
-### GET /analytics/entries/summary
-Get entry statistics summary.
+The codes the operation entries cite:
 
-**Response:**
+| Code | Status | Meaning |
+|---|---|---|
+| `SG_004` | 401 | SteamGifts rejects the stored session: it answers the home page request with a status other than 200 (`details.status_code`), or the page holds no XSRF token (`details.reason` is `xsrf_token_not_found`). The event `session_invalid` is also sent on the WebSocket |
+| `SG_002` | 502 | A request to SteamGifts fails in transport (connection, timeout, read error) after the retries; `details.url` is the address requested |
+| `STEAM_003` | 429 | The Steam store API is rate limiting and the game is not cached; `details.retry_after_seconds` is the time left |
+| `CONFIG_002` | 500 | A stored `autojoin_priorities`, `excluded_genres` or `included_genres` value cannot be parsed |
+| `SYS_001` | 500 | An exception no handler knows; `details.type` is the name of its class |
+
+### Validation errors
+
+Returned with status `422` when a path parameter, a query parameter or a
+request body fails its declared type, bounds or pattern. `detail` is a list
+with one item per failure.
+
+| Field | Type | Description |
+|---|---|---|
+| `detail[].type` | string | Kind of failure, for example `greater_than_equal` |
+| `detail[].loc` | array | Where the value was: `path`, `query` or `body`, then the name |
+| `detail[].msg` | string | Text of the failure |
+| `detail[].input` | any | The value received |
+| `detail[].ctx` | object | The bound or pattern that failed; absent for some kinds |
+
 ```json
 {
-  "success": true,
-  "data": {
-    "total_entries": 42,
-    "successful_entries": 40,
-    "failed_entries": 2,
-    "success_rate": 95.2,
-    "total_points_spent": 450,
-    "average_points_per_entry": 10.7,
-    "by_type": {
-      "manual": 10,
-      "auto": 30,
-      "wishlist": 2
+  "detail": [
+    {
+      "type": "greater_than_equal",
+      "loc": ["query", "limit"],
+      "msg": "Input should be greater than or equal to 1",
+      "input": "0",
+      "ctx": {
+        "ge": 1
+      }
     }
-  }
+  ]
 }
 ```
 
-### GET /analytics/giveaways/summary
-Get giveaway statistics summary.
+### Common errors
 
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "total_giveaways": 155,
-    "active_giveaways": 100,
-    "entered_giveaways": 30,
-    "hidden_giveaways": 5,
-    "expiring_24h": 25
-  }
-}
-```
+The entries do not repeat these two. The first applies to every operation
+that takes a parameter or a body, the second to every operation.
 
-### GET /analytics/games/summary
-Get game cache statistics.
+| Status | Body | When |
+|---|---|---|
+| 422 | Validation errors | A parameter or the body fails its declared type, bounds or pattern |
+| 500 | `error` object, code `SYS_001` | An exception no handler knows |
 
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "total_games": 135,
-    "games": 120,
-    "dlc": 10,
-    "bundles": 5,
-    "stale_games": 3
-  }
-}
-```
-
-### GET /analytics/dashboard
-Get all dashboard data in a single request.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "giveaways": {
-      "total": 155,
-      "active": 100,
-      "entered": 30
-    },
-    "entries": {
-      "total": 42,
-      "successful": 40,
-      "success_rate": 95.2,
-      "total_points_spent": 450
-    },
-    "expiring_soon": [
-      {
-        "code": "FDVzQ",
-        "game_name": "Portal 2",
-        "price": 15,
-        "end_time": "2026-01-12T18:00:00"
-      }
-    ],
-    "recent_entries": [
-      {
-        "id": 1,
-        "giveaway_id": 42,
-        "points_spent": 15,
-        "status": "success",
-        "entered_at": "2026-01-12T15:30:00"
-      }
-    ]
-  }
-}
-```
-
----
-
-## Scheduler
-
-### GET /scheduler/status
-Get scheduler status.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "running": false,
-    "paused": false,
-    "job_count": 2,
-    "jobs": []
-  }
-}
-```
-
-### POST /scheduler/start
-Start the scheduler.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "message": "Scheduler started",
-    "running": true
-  }
-}
-```
-
-### POST /scheduler/stop
-Stop the scheduler.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "message": "Scheduler stopped",
-    "running": false
-  }
-}
-```
-
-### POST /scheduler/scan
-Trigger a manual giveaway scan.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "new": 50,
-    "updated": 10,
-    "pages_scanned": 3,
-    "scan_time": 15.5,
-    "skipped": false
-  }
-}
-```
-
-### POST /scheduler/scan/quick
-Trigger a quick scan (single page).
-
-**Response:** Same as POST /scheduler/scan
-
-### POST /scheduler/enter/{giveaway_code}
-Manually enter a specific giveaway.
-
-**Path Parameters:**
-- `giveaway_code`: string (SteamGifts giveaway code)
-
-**Response (success):**
-```json
-{
-  "success": true,
-  "data": {
-    "success": true,
-    "giveaway_code": "FDVzQ",
-    "points_spent": 15
-  }
-}
-```
-
----
-
-## System
-
-### GET /system/health
-Health check endpoint.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "status": "healthy",
-    "timestamp": "2026-01-12T18:00:00.000000",
-    "version": "0.1.0"
-  }
-}
-```
-
----
-
-## Logs
-
-### GET /system/logs
-Get activity logs. The filters combine with AND.
-
-**Query Parameters:**
-- `limit`: number (1-500, default: 50)
-- `offset`: number (default: 0)
-- `level`: `info` | `warning` | `error`
-- `event_type`: `scan` | `entry` | `error` | `config` | `scheduler` | `win`
-- `search`: string, case-insensitive match on the message
-- `from_date`: date (`YYYY-MM-DD`), only logs on or after this date
-- `to_date`: date (`YYYY-MM-DD`), only logs on or before this date
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "logs": [
-      {
-        "id": 123,
-        "level": "info",
-        "event_type": "scan",
-        "message": "Scan completed",
-        "created_at": "2026-01-12T15:00:00"
-      }
-    ],
-    "count": 412,
-    "limit": 50,
-    "offset": 0
-  }
-}
-```
-
-`count` is the number of logs that match the filters, not the size of the
-page.
-
----
-
-## WebSocket
-
-### WS /ws/events
-WebSocket connection for real-time updates. The path is not under the base
-URL. Messages sent by the client are ignored.
-
-**Events (server -> client):** every event has the same envelope.
-```json
-{
-  "type": "entry_success",
-  "data": {
-    "giveaway_code": "FDVzQ",
-    "game_name": "Portal 2",
-    "points_spent": 15
-  },
-  "timestamp": "2026-01-12T18:00:00.000000"
-}
-```
-
-**Event types:** `automation_cycle_completed`, `automation_cycle_failed`,
-`processing_completed`, `scan_completed`, `scan_failed`, `entry_success`,
-`entry_failed`, `win_check_failed`, `session_invalid`.
-
-The `data` of `processing_completed` and `scan_completed` is not described
-here yet. The others carry:
-
-- `entry_success`: `giveaway_code`, `game_name`, `points_spent`
-- `entry_failed`: `giveaway_code`, `error`
-- `automation_cycle_failed`: `error`
-- `automation_cycle_completed`: the result of the cycle, the same object
-  `POST /scheduler/run` returns
-- `scan_failed`: `error`
-- `win_check_failed`: `error`
-- `session_invalid`: `reason`, `error_code`
-
----
-
-## Type Definitions
-
-### Giveaway
-```typescript
-interface Giveaway {
-  id: number;
-  code: string;              // SteamGifts giveaway code (e.g., "FDVzQ")
-  url: string;
-  game_id: number | null;
-  game_name: string;
-  price: number;             // Points cost
-  copies: number;
-  end_time: string | null;   // ISO datetime
-  is_hidden: boolean;
-  is_entered: boolean;
-  is_safe: boolean;
-  safety_score: number | null;
-  game_genres?: string[] | null; // joined from the cached game; null = unknown
-  discovered_at: string;
-  entered_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
-```
-
-### Entry
-```typescript
-interface Entry {
-  id: number;
-  giveaway_id: number;
-  points_spent: number;
-  status: 'success' | 'failed';
-  entry_type: 'manual' | 'auto' | 'wishlist';
-  error_message: string | null;
-  entered_at: string;
-  created_at: string;
-}
-```
+## Operations
 
 ### Settings
-```typescript
-type AutojoinPriorityItem =
-  | { type: "wishlist" }
-  | { type: "dlc" }
-  | { type: "ending_soon"; threshold_minutes: number };
 
-interface Settings {
-  id: number;
-  phpsessid: string | null;
-  user_agent: string;
-  xsrf_token: string | null;
-  safety_check_enabled: boolean;
-  auto_hide_unsafe: boolean;
-  autojoin_enabled: boolean;
-  autojoin_start_at: number;
-  autojoin_stop_at: number;
-  autojoin_min_price: number;
-  autojoin_min_score: number | null;
-  autojoin_min_reviews: number | null;
-  autojoin_max_game_age: number | null;
-  autojoin_priorities: AutojoinPriorityItem[];
-  excluded_genres: string[];
-  included_genres: string[];
-  scan_interval_minutes: number;
-  max_entries_per_cycle: number;
-  automation_enabled: boolean;
-  max_scan_pages: number;
-  entry_delay_min: number;
-  entry_delay_max: number;
-  log_retention_days: number;
-  last_synced_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
-```
+The settings row and the SteamGifts session. Described in [api-settings.md](api-settings.md).
 
-### GenreList
-```typescript
-interface GenreCount {
-  name: string;
-  count: number;
-}
+| Operation | Summary |
+|---|---|
+| [`GET /settings`](api-settings.md#get-settings) | Return the settings |
+| [`PUT /settings`](api-settings.md#put-settings) | Update any subset of the settings |
+| [`DELETE /settings/credentials`](api-settings.md#delete-settingscredentials) | Clear the PHPSESSID and XSRF token and restore the default user agent |
+| [`POST /settings/credentials`](api-settings.md#post-settingscredentials) | Store a PHPSESSID and optionally a user agent |
+| [`POST /settings/reset`](api-settings.md#post-settingsreset) | Restore the defaults of the configuration, keeping credentials |
+| [`POST /settings/test-session`](api-settings.md#post-settingstest-session) | Test the stored PHPSESSID against SteamGifts |
+| [`POST /settings/validate`](api-settings.md#post-settingsvalidate) | Check the stored configuration for errors and warnings |
 
-interface GenreList {
-  genres: GenreCount[];  // GET /games/genres
-}
-```
+### Giveaways
+
+The cached giveaways: listings, entering, hiding, safety checks and the auto-join decision. Described in [api-giveaways.md](api-giveaways.md).
+
+| Operation | Summary |
+|---|---|
+| [`GET /giveaways`](api-giveaways.md#get-giveaways) | List giveaways, filtered by search text or entry status |
+| [`GET /giveaways/active`](api-giveaways.md#get-giveawaysactive) | Active giveaways, or the saved auto-join policy's candidates among them |
+| [`GET /giveaways/dlc`](api-giveaways.md#get-giveawaysdlc) | Active DLC giveaways, or the saved policy's candidates among them |
+| [`GET /giveaways/eligible`](api-giveaways.md#get-giveawayseligible) | The saved auto-join policy's enter candidates with their decisions |
+| [`GET /giveaways/entered`](api-giveaways.md#get-giveawaysentered) | Giveaways the user has entered |
+| [`GET /giveaways/expiring`](api-giveaways.md#get-giveawaysexpiring) | Giveaways ending within a number of hours |
+| [`POST /giveaways/preview`](api-giveaways.md#post-giveawayspreview) | Dry-run an unsaved auto-join policy |
+| [`GET /giveaways/registry`](api-giveaways.md#get-giveawaysregistry) | The auto-join rules as data |
+| [`GET /giveaways/search/{query}`](api-giveaways.md#get-giveawayssearchquery) | Search giveaways by game name |
+| [`GET /giveaways/stats`](api-giveaways.md#get-giveawaysstats) | Giveaway counts |
+| [`POST /giveaways/sync`](api-giveaways.md#post-giveawayssync) | Scan SteamGifts listing pages into the database |
+| [`GET /giveaways/wishlist`](api-giveaways.md#get-giveawayswishlist) | Active wishlist giveaways, or the saved policy's candidates among them |
+| [`GET /giveaways/won`](api-giveaways.md#get-giveawayswon) | Giveaways the user has won |
+| [`GET /giveaways/{code}`](api-giveaways.md#get-giveawayscode) | One giveaway by code |
+| [`POST /giveaways/{code}/check-safety`](api-giveaways.md#post-giveawayscodecheck-safety) | Score a giveaway page for trap language |
+| [`POST /giveaways/{code}/comment`](api-giveaways.md#post-giveawayscodecomment) | Post a comment on a giveaway page |
+| [`POST /giveaways/{code}/enter`](api-giveaways.md#post-giveawayscodeenter) | Enter a giveaway |
+| [`POST /giveaways/{code}/hide`](api-giveaways.md#post-giveawayscodehide) | Hide a giveaway in this application |
+| [`POST /giveaways/{code}/hide-on-steamgifts`](api-giveaways.md#post-giveawayscodehide-on-steamgifts) | Hide a giveaway's game on SteamGifts |
+| [`POST /giveaways/{code}/remove-entry`](api-giveaways.md#post-giveawayscoderemove-entry) | Remove the local entry record |
+| [`POST /giveaways/{code}/unhide`](api-giveaways.md#post-giveawayscodeunhide) | Unhide a giveaway in this application |
+
+### Games
+
+The cache of Steam game data. Described in [api-games.md](api-games.md).
+
+| Operation | Summary |
+|---|---|
+| [`GET /games/`](api-games.md#get-games) | List cached games, filtered |
+| [`POST /games/bulk-cache`](api-games.md#post-gamesbulk-cache) | Cache up to 50 games by App ID |
+| [`GET /games/genres`](api-games.md#get-gamesgenres) | Genres of cached games with counts |
+| [`GET /games/highly-rated`](api-games.md#get-gameshighly-rated) | Cached games above a score and review count |
+| [`POST /games/refresh-stale`](api-games.md#post-gamesrefresh-stale) | Refresh the oldest stale cached games |
+| [`GET /games/search/{query}`](api-games.md#get-gamessearchquery) | Search cached games by name |
+| [`GET /games/stats`](api-games.md#get-gamesstats) | Counts of cached games by type |
+| [`GET /games/{app_id}`](api-games.md#get-gamesapp_id) | One game, read through the cache |
+| [`POST /games/{app_id}/refresh`](api-games.md#post-gamesapp_idrefresh) | Refresh one game from Steam |
+
+### Entries
+
+The history of giveaway entries. Described in [api-entries.md](api-entries.md).
+
+| Operation | Summary |
+|---|---|
+| [`GET /entries/`](api-entries.md#get-entries) | Filtered, paginated entries, each with a summary of its giveaway |
+| [`GET /entries/failed`](api-entries.md#get-entriesfailed) | Most recent failed entries |
+| [`GET /entries/giveaway/{giveaway_id}`](api-entries.md#get-entriesgiveawaygiveaway_id) | The entry made for one giveaway |
+| [`GET /entries/history`](api-entries.md#get-entrieshistory) | Most recent entries, each with game name and giveaway code |
+| [`GET /entries/points/total`](api-entries.md#get-entriespointstotal) | Points spent on all entries and on successful ones |
+| [`GET /entries/recent`](api-entries.md#get-entriesrecent) | Most recent entries |
+| [`GET /entries/stats`](api-entries.md#get-entriesstats) | Entry counts, points and success rate |
+| [`GET /entries/successful`](api-entries.md#get-entriessuccessful) | Most recent successful entries |
+| [`GET /entries/{entry_id}`](api-entries.md#get-entriesentry_id) | One entry |
+
+### Analytics
+
+Aggregated numbers for the dashboard and the statistics pages. Described in [api-analytics.md](api-analytics.md).
+
+| Operation | Summary |
+|---|---|
+| [`GET /analytics/dashboard`](api-analytics.md#get-analyticsdashboard) | Everything the dashboard shows, in one request; tests the SteamGifts session |
+| [`GET /analytics/entries/summary`](api-analytics.md#get-analyticsentriessummary) | Entry counts, success rate and points, optionally for a period |
+| [`GET /analytics/entries/trends`](api-analytics.md#get-analyticsentriestrends) | Entries, points and wins per day over 7, 30 or 365 days |
+| [`GET /analytics/games/summary`](api-analytics.md#get-analyticsgamessummary) | Counts of cached games by type, and how many are stale |
+| [`GET /analytics/giveaways/summary`](api-analytics.md#get-analyticsgiveawayssummary) | Giveaway counts, wins and win rate, optionally for a period |
+| [`GET /analytics/overview`](api-analytics.md#get-analyticsoverview) | All-time giveaway and entry statistics |
+| [`GET /analytics/points`](api-analytics.md#get-analyticspoints) | Points spent in total, by entry status and by entry type |
+| [`GET /analytics/recent-activity`](api-analytics.md#get-analyticsrecent-activity) | Entries created in the last N hours |
+| [`GET /analytics/scheduler/summary`](api-analytics.md#get-analyticsschedulersummary) | Scheduler counters and scan times |
+
+### Scheduler
+
+The automation job and the manual triggers. Described in [api-scheduler.md](api-scheduler.md).
+
+| Operation | Summary |
+|---|---|
+| [`GET /scheduler/status`](api-scheduler.md#get-schedulerstatus) | Running and paused state and the scheduled jobs |
+| [`POST /scheduler/start`](api-scheduler.md#post-schedulerstart) | Start the scheduler and schedule the automation cycle |
+| [`POST /scheduler/stop`](api-scheduler.md#post-schedulerstop) | Stop the scheduler |
+| [`POST /scheduler/pause`](api-scheduler.md#post-schedulerpause) | Pause all jobs |
+| [`POST /scheduler/resume`](api-scheduler.md#post-schedulerresume) | Resume paused jobs |
+| [`POST /scheduler/run`](api-scheduler.md#post-schedulerrun) | Run one full automation cycle now |
+| [`POST /scheduler/scan`](api-scheduler.md#post-schedulerscan) | Scan regular, wishlist and DLC giveaways now |
+| [`POST /scheduler/scan/quick`](api-scheduler.md#post-schedulerscanquick) | Scan one page of regular giveaways |
+| [`POST /scheduler/process`](api-scheduler.md#post-schedulerprocess) | Enter eligible giveaways now |
+| [`POST /scheduler/sync-wins`](api-scheduler.md#post-schedulersync-wins) | Read the SteamGifts won page |
+| [`POST /scheduler/enter/{giveaway_code}`](api-scheduler.md#post-schedulerentergiveaway_code) | Enter one giveaway |
+
+### System
+
+Health, application information and the activity logs. Described in [api-system.md](api-system.md).
+
+| Operation | Summary |
+|---|---|
+| [`GET /`](api-system.md#get-) | Application name, version and status (outside the base URL) |
+| [`GET /health`](api-system.md#get-health) | Liveness check (outside the base URL) |
+| [`GET /system/health`](api-system.md#get-systemhealth) | Health status inside the response envelope |
+| [`GET /system/info`](api-system.md#get-systeminfo) | Application name, version, debug flag and database URL |
+| [`GET /system/logs`](api-system.md#get-systemlogs) | Page of activity logs, filtered |
+| [`DELETE /system/logs`](api-system.md#delete-systemlogs) | Delete every activity log |
+| [`GET /system/logs/export`](api-system.md#get-systemlogsexport) | Download all activity logs as JSON or CSV |
+
+### WebSocket
+
+Live events pushed to connected clients. Described in [api-websocket.md](api-websocket.md).
+
+| Endpoint | Summary |
+|---|---|
+| [`WS /ws/events`](api-websocket.md#ws-wsevents) | Every event the backend sends, in one envelope |
+
+## Shared objects
+
+Objects that several operations return, each described once.
+
+| Object | Described in |
+|---|---|
+| Giveaway | [Giveaway object](api-giveaways.md#giveaway-object) |
+| Candidate | [Candidate object](api-giveaways.md#candidate-object) |
+| Game | [Game object](api-games.md#game-object) |
+| Entry | [Entry object](api-entries.md#entry-object) |
+| Settings | [Settings object](api-settings.md#settings-object) |
