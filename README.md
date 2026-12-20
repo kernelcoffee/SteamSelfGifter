@@ -34,6 +34,11 @@ SteamSelfGifter is an automated bot for entering Steam game giveaways on SteamGi
 
 ![Analytics page](docs/screenshots/analytics.png)
 
+## Documentation
+
+- [Reference](docs/reference/README.md): the API and the backend components, to look up while working.
+- [Explanation](docs/explanation/README.md): how the backend is built and why, and the toolchain decisions.
+
 ## Quick Start
 
 ### Docker (Recommended)

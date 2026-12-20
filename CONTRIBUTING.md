@@ -74,6 +74,11 @@ pytest                # All tests
 pytest --cov=src      # With coverage
 ```
 
+The tests under `backend/tests/integration/` call the real SteamGifts site.
+They are skipped unless you pass `--run-integration`, and most of them need a
+valid PHPSESSID, given in the `STEAMGIFTS_PHPSESSID` environment variable or
+with `--phpsessid`.
+
 ### Frontend
 ```bash
 cd frontend
